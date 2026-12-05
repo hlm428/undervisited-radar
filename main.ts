@@ -26,8 +26,11 @@
 //   4. Retention from favorites rate and session length gives a decay
 //      factor for the growth.
 //   5. Project 30 days of damped growth; score = projected /
-//      max(1, 100000 - visits). Keep score >= 1.0, sort by score
-//      descending, ties by id ascending, take at most 10.
+//      max(1, 100000 - visits), scaled down when a single day
+//      dominates the recent window (a one-day spike, not sustained
+//      demand) or when the window has already fallen off its peak.
+//      Keep score >= 1.0, sort by score descending, ties by id
+//      ascending, take at most 10.
 
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -150,7 +153,32 @@ function rank(snapshot: Snapshot): string[] {
       r *= 1 + (g - 1) * damp;
       damp *= decay;
     }
-    const score = projected / Math.max(1, 100000 - game.visits);
+    // Spike-share penalty: when a single day dominates the recent
+    // window, the growth is a one-day spike, not sustained demand.
+    // (One day is 1/n of the window by construction for a young game,
+    // so this only applies with at least 4 nonzero days in the window.)
+    const rawLast7 = last7.map((t) => daily[t.idx]);
+    const rawSum = rawLast7.reduce((a, b) => a + b, 0);
+    const rawPeak = Math.max(...rawLast7);
+    const share = rawSum > 0 ? rawPeak / rawSum : 0;
+    let spikeFactor = 1;
+    if (last7.length >= 4 && share > 0.4) {
+      spikeFactor = clamp((0.55 - share) / 0.15, 0, 1);
+    }
+    // Spike-decay penalty: when the peak towers over the sustained rate
+    // and the most recent day has already fallen well off that peak, the
+    // spike is over and the projected growth will not materialize.
+    const lastRaw = rawLast7[rawLast7.length - 1];
+    const decayRatio = rawPeak > 0 ? lastRaw / rawPeak : 1;
+    const peakRatio = rawPeak / Math.max(1, r0);
+    let decayFactor = 1;
+    if (last7.length >= 4 && peakRatio > 2.5 && decayRatio < 0.7) {
+      decayFactor = clamp(decayRatio / 0.7, 0, 1);
+    }
+    const score =
+      (projected / Math.max(1, 100000 - game.visits)) *
+      spikeFactor *
+      decayFactor;
     if (score >= 1.0) scored.push({ id: game.id, score });
   }
 
